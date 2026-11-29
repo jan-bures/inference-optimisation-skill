@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
-# Print the real memory footprint (bytes) of a containerised model server, for bench.py's memory watchdog.
-#   mem.sh CONTAINER [unified]
+# Print the real memory footprint (bytes) of a model server, for bench.py's memory watchdog.
+#   mem.sh CONTAINER_OR_TARGET [auto|unified|macos]
 # Discrete NVIDIA GPU: sums nvidia-smi used memory of the container's processes + container anon RSS.
 # Unified memory (Intel/AMD iGPU, Linux DRM drivers): sums drm-resident-* (deduplicated by drm-client-id)
 # over the container's processes + cgroup anon. Reading other users' fdinfo needs root: run the watchdog
 # with passwordless sudo for this script, or as root. Never embed a password here.
+# Apple Silicon (macOS): reports system wired bytes via vm_stat (or process RSS if target is a numeric PID).
 set -euo pipefail
-c=${1:?container name}; mode=${2:-auto}
+c=${1:?container name or macOS target}; mode=${2:-auto}
+if [ "$mode" = macos ] || [ "$(uname -s)" = Darwin ]; then
+  if [[ "$c" =~ ^[0-9]+$ ]]; then
+    kb=$(ps -o rss= -p "$c" 2>/dev/null | tr -d ' ' || echo 0)
+    echo $(( ${kb:-0} * 1024 ))
+  else
+    psize=$(pagesize 2>/dev/null || echo 16384)
+    wired=$(vm_stat 2>/dev/null | awk '/Pages wired down:/{gsub(/\./,"",$NF); print $NF+0}')
+    echo $(( ${wired:-0} * psize ))
+  fi
+  exit 0
+fi
 pids=$(docker top "$c" -eo pid 2>/dev/null | tail -n +2 | tr '\n' ' ')
 [ -z "$pids" ] && { echo 0; exit 0; }
 cid=$(docker inspect -f '{{.Id}}' "$c")

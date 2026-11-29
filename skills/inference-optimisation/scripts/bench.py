@@ -2,19 +2,21 @@
 """Engine-agnostic hill-climb benchmark for any OpenAI-compatible server (vLLM, SGLang, llama.cpp server,
 TabbyAPI, MLX-LM server, LM Studio, Ollama's /v1 ...). Standard library only.
 
-  python3 bench.py run configs/NAME.json [--long N] [--skip-cN] [--reps 6]
+  python3 bench.py run configs/NAME.json [--long N] [--skip-cN] [--reps 6] [--greedy-ab]
   python3 bench.py show [ledger.jsonl]
 
 Config (JSON):
   {
     "name": "ctl-a",                              # unique run name (ledger key)
     "base_url": "http://127.0.0.1:8000",
+    "api_key_env": "LOCALAI_API_KEY",              # optional env var name for Bearer auth (never embed secret)
     "model": "my-model",                           # served model name
     "launch": ["docker", "run", "-d", "..."],      # optional; omit to benchmark an already-running server
     "stop":   ["docker", "stop", "-t", "60", "srv"],  # optional; run after a drain wait
     "health_timeout_s": 900,
     "concurrency": 4,                              # N for the cN test
     "prefill_lengths": [4096, 32768],              # approximate prompt tokens for cold prefill
+    "warm_prefix_length": 16384,                   # optional: measure warm follow-up TTFT & cached_tokens %
     "extra_body": {"chat_template_kwargs": {"enable_thinking": false}},  # merged into every request
     "temperature": 0.6,
     "memory": {"cap_gib": 46, "probe": ["bash", "mem.sh", "srv"], "interval_s": 3},  # probe prints bytes
@@ -23,8 +25,9 @@ Config (JSON):
 
 Measurements (all token counts come from the server's usage stats, never from streamed chunks):
   startup_s, ttft_short_ms, c1_decode (median of --reps), c1_all, cN_aggregate (wall clock), cN_per_stream,
-  prefill_<L> (prompt_tokens / TTFT on a unique cold prompt), long-context needle retrieval (--long),
-  mem_peak_gib, flags (LOOP, REQ_FAIL, ON_BATTERY, MEM_CAP). Results are appended to ledger.jsonl.
+  prefill_<L> (prompt_tokens / TTFT on a unique cold prompt), warm_ttft_ms / warm_cached_pct (if configured),
+  long-context needle retrieval (--long), mem_peak_gib, flags (LOOP, LEN_CUT, REQ_FAIL, ON_BATTERY, MEM_CAP).
+  Results are appended to ledger.jsonl.
 The server is left running after a run (the next run's launch stops it first); stop it yourself when done.
 """
 import json, os, random, statistics, string, subprocess, sys, threading, time, urllib.request
@@ -50,9 +53,18 @@ def log(*a):
 class Server:
     def __init__(self, cfg):
         self.cfg, self.base = cfg, cfg.get("base_url", "http://127.0.0.1:8000").rstrip("/")
+        key_env = cfg.get("api_key_env")
+        self.api_key = os.environ.get(key_env) if key_env else None
+
+    def _headers(self, extra=None):
+        h = dict(extra or {})
+        if self.api_key:
+            h["Authorization"] = f"Bearer {self.api_key}"
+        return h
 
     def get(self, path, timeout=5):
-        with urllib.request.urlopen(self.base + path, timeout=timeout) as r:
+        req = urllib.request.Request(self.base + path, headers=self._headers())
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read() or b"{}")
 
     def healthy(self):
@@ -62,14 +74,14 @@ class Server:
             return False
 
     def chat(self, prompt, max_tokens, temperature=None, timeout=7200):
-        """Stream one chat completion. Returns ttft, decode tok/s, prompt/completion tokens (server usage)."""
+        """Stream one chat completion. Returns ttft, decode tok/s, prompt/completion/cached tokens, finish_reason."""
         body = {"model": self.cfg["model"], "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": max_tokens, "stream": True, "stream_options": {"include_usage": True},
                 "temperature": self.cfg.get("temperature", 0.6) if temperature is None else temperature}
         body.update(self.cfg.get("extra_body", {}))
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
-        t0 = time.monotonic(); t_first = None; text = []; usage = {}
+                                     headers=self._headers({"Content-Type": "application/json"}))
+        t0 = time.monotonic(); t_first = None; text = []; usage = {}; finish_reason = None
         with urllib.request.urlopen(req, timeout=timeout) as r:
             for raw in r:
                 line = raw.decode("utf-8", "replace").strip()
@@ -82,6 +94,8 @@ class Server:
                 if ev.get("usage"):
                     usage = ev["usage"]
                 for ch in ev.get("choices") or []:
+                    if ch.get("finish_reason"):
+                        finish_reason = ch["finish_reason"]
                     d = ch.get("delta") or {}
                     piece = (d.get("content") or "") + (d.get("reasoning_content") or d.get("reasoning") or "")
                     if piece:
@@ -90,10 +104,12 @@ class Server:
                         text.append(piece)
         t_end = time.monotonic()
         ct, pt = usage.get("completion_tokens"), usage.get("prompt_tokens")
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", usage.get("cached_tokens"))
         if t_first is None:
             t_first = t_end
         decode = (ct - 1) / (t_end - t_first) if ct and ct > 1 and t_end > t_first else None
         return {"ttft": t_first - t0, "decode": decode, "completion_tokens": ct, "prompt_tokens": pt,
+                "cached_tokens": cached, "finish_reason": finish_reason,
                 "wall": t_end - t0, "t0": t0, "t_end": t_end, "text": "".join(text)}
 
 
@@ -149,9 +165,13 @@ class MemWatch(threading.Thread):
                 self.on_trip()
 
 
-def run(cfg_path, long_ctx=None, skip_cn=False, reps=6):
+def run(cfg_path, long_ctx=None, skip_cn=False, reps=6, greedy_ab=False):
     cfg = json.load(open(cfg_path))
-    srv, res, flags = Server(cfg), {"name": cfg["name"], "time": time.strftime("%Y-%m-%dT%H:%M:%S")}, []
+    temp_override = 0.0 if greedy_ab else None
+    srv = Server(cfg)
+    res = {"name": cfg["name"], "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+           "temperature": 0.0 if greedy_ab else cfg.get("temperature", 0.6)}
+    flags = []
     if cfg.get("require_ac") and not on_ac():
         sys.exit("refusing to run on battery (require_ac)")
 
@@ -186,11 +206,13 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6):
 
         c1 = []
         for i in range(reps):
-            r = srv.chat(PROMPTS[i % len(PROMPTS)], 512)
+            r = srv.chat(PROMPTS[i % len(PROMPTS)], 512, temperature=temp_override)
             if r["decode"]:
                 c1.append(round(r["decode"], 2))
             if looping(r["text"]):
                 flags.append("LOOP")
+            if r.get("finish_reason") == "length" and (r.get("completion_tokens") or 0) >= 512:
+                flags.append("LEN_CUT")
         res["c1_decode"] = round(statistics.median(c1), 2) if c1 else None
         res["c1_all"] = c1
         log("c1 median", res["c1_decode"], c1)
@@ -198,7 +220,7 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6):
         n = int(cfg.get("concurrency", 4))
         if n > 1 and not skip_cn:
             with ThreadPoolExecutor(n) as ex:
-                rs = list(ex.map(lambda i: srv.chat(PROMPTS[i % len(PROMPTS)], 512), range(n)))
+                rs = list(ex.map(lambda i: srv.chat(PROMPTS[i % len(PROMPTS)], 512, temperature=temp_override), range(n)))
             toks = sum((x["completion_tokens"] or 0) for x in rs)
             wall = max(x["t_end"] for x in rs) - min(x["t0"] for x in rs)
             res[f"c{n}_aggregate"] = round(toks / wall, 2)
@@ -211,6 +233,16 @@ def run(cfg_path, long_ctx=None, skip_cn=False, reps=6):
             res[f"prefill_{L}"] = round(r["prompt_tokens"] / r["ttft"], 1) if r["prompt_tokens"] else None
             res[f"prefill_{L}_tokens"] = r["prompt_tokens"]
             log(f"prefill ~{L}", res[f"prefill_{L}"], "tok/s over", r["prompt_tokens"], "tokens")
+
+        if cfg.get("warm_prefix_length"):
+            wlen = int(cfg["warm_prefix_length"])
+            wprompt, _ = document(wlen, seed=991)
+            srv.chat(wprompt, 1, temperature=0.0)  # populate prefix cache
+            rw = srv.chat(wprompt, 1, temperature=0.0)
+            res["warm_ttft_ms"] = round(rw["ttft"] * 1000, 1)
+            if rw.get("prompt_tokens") and rw.get("cached_tokens") is not None:
+                res["warm_cached_pct"] = round(100.0 * rw["cached_tokens"] / rw["prompt_tokens"], 1)
+            log("warm prefix", res["warm_ttft_ms"], "ms cached_pct=", res.get("warm_cached_pct"))
 
         if long_ctx:
             prompt, codes = document(long_ctx, seed=7)
@@ -259,4 +291,5 @@ if __name__ == "__main__":
         show(*(a[1:2]))
     else:
         opt = lambda k, d=None: a[a.index(k) + 1] if k in a else d
-        run(a[1], long_ctx=int(opt("--long")) if opt("--long") else None, skip_cn="--skip-cN" in a, reps=int(opt("--reps", 6)))
+        run(a[1], long_ctx=int(opt("--long")) if opt("--long") else None,
+            skip_cn="--skip-cN" in a, reps=int(opt("--reps", 6)), greedy_ab="--greedy-ab" in a)

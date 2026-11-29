@@ -53,3 +53,38 @@ Most "wins" and "regressions" in inference tuning are measurement errors. In eve
 - Profile prefill by stage (GEMM, attention, MoE, linear attention, norms/Hadamards) before picking the next lever.
 - Debug builds that remove work (e.g. skipping dequantization) change code generation, so they are not valid lower bounds.
 - Read the ISA or assembly when a kernel is "at the limit". Register-region moves, spills and serialized tails hide there.
+
+## Controlling `T=1.0` speculative-decoding trajectory variance `[L]`
+
+At `T > 0`, different sampled token trajectories cause huge swings in speculative draft acceptance — large enough to invert an engine A/B verdict:
+- **Measured case:** Comparing `Splash 1.7.4` vs `Super-Splash 1.7.3` on `Inkling-2-Mini-Honed` NVFP4 (`DFlash2`, `c=2`), raw `T=1.0` runs made `1.7.4` look **`-25.4%` slower** (`171.7` vs `230.2 tok/s`). Re-running under identical **`T=0.0` greedy** trajectories flipped the verdict completely: `1.7.4` was **`+8.1–8.2%` faster** (`169.7–169.9` vs `157.0 tok/s`, `6.03 s` vs `6.52 s`) and booted `2.1×` faster (`5.56–6.84 s` vs `11.81 s`).
+- **Rule:** Gate every engine, kernel, and speculative-decoding change on **both** greedy `T=0.0` (`bench.py --greedy-ab`) and target `T`.
+
+## Real-denominator agentic metrics
+
+Raw thinking-off `tok/s` misses the dominant drivers of real user latency. For coding/agentic workloads, always report:
+- **Task solve rate** (with honest sample size and paired uncertainty — e.g. `22/24` has a `74–98%` Wilson 95% CI; small suites only detect large effects);
+- **Wall time per solved task** and **total completion tokens per solved task**;
+- **Reasoning-token share** (`reasoning_tokens / completion_tokens`);
+- **Prefix-cache hit ratio** (`cached_tokens / prompt_tokens`) and warm follow-up TTFT;
+- **Reliability failure counts:** `finish_reason == "length"` (`LEN_CUT`) cutoffs, malformed tool calls, and incomplete streams.
+
+## Tiered recursive evaluation (`quick → standard → full`)
+
+Avoid wasting hours of GPU time on candidates that already lose on a fast multi-axis check, and avoid overfitting to any single small benchmark:
+1. **Start at `quick` (~25–45 min):** combine a hard, non-saturated real-repo subset (`6` tasks) with fast public leaderboard slices (e.g. `SciCode` validation 15, `Terminal-Bench` sample 10, `FeatureBench Lite` 5-task slice). Stop early on clear losses.
+2. **Escalate to `standard` only on close/tied scores:** pass `--escalate-from <quick_run_dir>` so already-completed tasks are reused/skipped (`0s` re-run) while running the net-new tasks (e.g. `SciCode` test 65, `Terminal-Bench 2.1` 32, remaining 25 `FeatureBench Lite` tasks).
+3. **Escalate to `full` only if still tied:** reuse all `standard` results and add full `Terminal-Bench@2.0` (89) and `SWE-bench Pro V2 HARD-51` (51).
+4. **Anti-overfitting:** every optimization must be 100% general — never special-case benchmark task names, repos, or hidden assertions.
+
+## Zero-secret evaluation isolation
+
+When Docker-isolated eval harnesses (`Harbor`, `FeatureBench`, `inspect_ai`, custom devboxes) call a remote or local authenticated inference gateway:
+- Run a local loopback proxy (`127.0.0.1:18030`, reachable from Docker via `host.docker.internal:18030`) that relays requests over SSH to the inference host.
+- Read the gateway API key **only inside the inference-host subprocess**, never in eval host `.env` files, TOML configs, or container environments, and redact any accidental echo of the key on the inference host before streaming back.
+
+## Apple Silicon unified-memory accounting
+
+Standard `ps` RSS and Linux cgroups do not apply on macOS Metal:
+- Verify the wired GPU ceiling (`sysctl iogpu.wired_limit_mb`, e.g. `59392` on 64 GB) before every run.
+- Track `vm_stat` wired pages, **swapouts (must stay `0` under load)**, `footprint`, and engine-logged Metal allocation peak alongside the `>= 40 GB` free disk floor.

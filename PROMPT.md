@@ -8,8 +8,8 @@ You are optimising the serving speed of a local LLM on this machine. Use the `in
 
 ## Target
 
-- **Model:** `<model name / repo @ revision>`, quantization `<e.g. EXL3 4bpw / GGUF Q4_K_M / AWQ / FP8 / MLX 4-bit>`
-- **Engine:** `<vLLM / SGLang / llama.cpp / TabbyAPI / MLX-LM / …>`
+- **Model:** `<model name / repo @ revision>`, quantization `<e.g. EXL3 4bpw / NVFP4 / STQ 2.25bpw / TQ2_0 / GGUF Q4_K_M / AWQ / FP8 / MLX 4-bit>`
+- **Engine:** `<vLLM / SGLang / llama.cpp / TabbyAPI / Splash / Strata / Sushi / mlx-serve / oMLX / TensorFold / …>`
 - **Current launch:** `<command, or "the server on http://127.0.0.1:8000">`
 - **Hardware:** `<GPU(s), memory, unified or discrete>`
 - **Metrics to maximise, in priority order:** `<e.g. c1 decode tok/s, c4 aggregate decode, prefill tok/s at 4K/32K/256K, KV capacity, startup time, TTFT>`
@@ -22,21 +22,25 @@ You are optimising the serving speed of a local LLM on this machine. Use the `in
 
 ## How to manage the work
 
+0.5. **Scan the frontier online (`references/frontier-research.md`).**
+   - Check latest releases *and* open PRs on the target engine and sibling engines for this hardware, plus recent arXiv papers, Hugging Face quants/drafters/adapters, and practitioner posts (7-day freshness rule).
+   - Tag every finding `[L]` (local measured), `[E]` (external/literature), `[T]` (theoretical), or `[U]` (unverified). Gate any downloaded artifact on SHA-256 + GGUF static security scan before loading.
 1. **Set up and measure.**
    - Set up the experiment directory: `PLAN.md`, `THEORY.md`, `configs/`, `ledger.jsonl`, `best-config.json`.
-   - Inventory the machine, and measure real bandwidth and matmul throughput.
+   - Inventory the machine (including `iogpu.wired_limit_mb` and `>= 40 GB` free disk on Apple Silicon), and measure real bandwidth and matmul throughput.
    - Compute the ceilings with `scripts/ceiling.py` and write them to `THEORY.md`.
-   - Measure the baseline with `scripts/bench.py`.
+   - Measure the baseline with `scripts/bench.py` (both `--greedy-ab` at `T=0.0` for speculative control and target `T`, plus warm prefix-cache TTFT/`cached_tokens`).
 2. **Loop:**
-   - Pick the lever with the biggest expected gain, using the lever order in `SKILL.md` and the evidence in `references/levers.md`.
+   - Pick the lever with the biggest expected gain, using the lever order in `SKILL.md`, `references/levers.md`, and `references/weight-engineering-and-orchestration.md`.
    - Make exactly one change in a new config.
-   - Run it between two controls with `scripts/queue.sh ctl cand ctl`.
+   - Run it between two controls with `scripts/queue.sh ctl cand ctl` (checking both `T=0.0` greedy and target `T` for engine/speculative changes).
    - Accept or reject it, and log the numbers and the reason in `PLAN.md`.
    - Never rerun something `PLAN.md` already rejected without a new reason.
 3. **Gate every new best:**
-   - long-context needle retrieval at ~50%, then ~100% of the context;
+   - long-context needle retrieval at ~50%, then ~85–100% of the context;
    - a concurrent full-length soak if the KV pool is sized for N users;
-   - a greedy equivalence check for changes claimed to be lossless.
+   - tool-calling round trip, zero unexpected `LEN_CUT` cutoffs, and a greedy equivalence check for lossless claims;
+   - tiered recursive real-task evaluation (`quick → standard → full` via `--escalate-from` only on close/tied scores), strictly 100% general with zero benchmark overfitting.
 4. **Safety, always:**
    - one GPU job at a time;
    - an AC power and performance-profile guard;

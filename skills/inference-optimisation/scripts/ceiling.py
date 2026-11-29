@@ -18,11 +18,18 @@ import json, sys
 
 
 def decode_ceiling(m, drafts, accept, ctx=0, n=1):
+    visits = float(m.get("loop_visits", 1))
     union = 1 - (1 - m["top_k"] / m["n_experts"]) ** ((drafts + 1) * n) if m.get("experts_gb") else 0
-    verify = m["dense_gb"] + m["lm_head_gb"] + m.get("experts_gb", 0) * union
+    verify = (m["dense_gb"] + m.get("experts_gb", 0) * union) * visits + m["lm_head_gb"]
     verify += n * m.get("kv_bytes_per_token", 0) * ctx / 1e9 * (drafts + 1 if m.get("kv_per_verify_row") else 1)
     draft = drafts * n * (m.get("draft_layer_gb", 0) + m.get("draft_head_gb", m["lm_head_gb"]))
-    return m["bandwidth_gbs"] / ((verify + draft) / (accept * n)) * n  # aggregate tok/s
+    gpu_s = (verify + draft) / m["bandwidth_gbs"]
+    ssd_s = 0.0
+    if m.get("ssd_read_gbs") and m.get("experts_gb"):
+        hit = float(m.get("expert_cache_hit_rate", 1.0))
+        miss_gb = m["experts_gb"] * union * visits * max(0.0, 1.0 - hit)
+        ssd_s = miss_gb / float(m["ssd_read_gbs"])
+    return (accept * n) / (gpu_s + ssd_s)  # aggregate tok/s
 
 
 def prefill_ceiling(m, L):
@@ -33,7 +40,12 @@ def prefill_ceiling(m, L):
 
 def main(path):
     m = json.load(open(path))
-    print(f"bandwidth {m['bandwidth_gbs']} GB/s, peak {m['peak_tflops']} TFLOPS, MFU {m['mfu']}")
+    extra = ""
+    if m.get("loop_visits", 1) != 1:
+        extra += f", loop_visits {m['loop_visits']}"
+    if m.get("ssd_read_gbs"):
+        extra += f", SSD {m['ssd_read_gbs']} GB/s (hit {100*m.get('expert_cache_hit_rate', 1.0):.1f}%)"
+    print(f"bandwidth {m['bandwidth_gbs']} GB/s, peak {m['peak_tflops']} TFLOPS, MFU {m['mfu']}{extra}")
     for n in m.get("concurrency", [1]):
         print(f"\nDecode ceiling, concurrency {n} (aggregate tok/s):")
         print("  drafts accept" + "".join(f"{c // 1024:>8}K" for c in m.get("contexts", [0])))

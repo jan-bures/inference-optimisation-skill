@@ -34,6 +34,14 @@ A tuned config is only useful if someone else can rebuild it and get the same re
 - Gate the same config more than once if acceptance ramps up (draft methods with warm-up). Never publish a "validated" result from a single wave.
 - Record peak memory: driver residency plus anon on unified memory.
 
+## 4.5. Security, integrity & zero-secret hygiene gate (required)
+
+- **Artifact integrity:** SHA-256 verify all downloaded weights, drafters, and prebuilt binaries against upstream LFS/release digests.
+- **GGUF static security check:** run `gguf-radar` (or `verify_gguf.py`) on every third-party GGUF and require `template=0` (no Jinja SSTI), `eof_overlay=0`, and `neg_zero_scales=0`; document any known benign `dead_blocks` padding.
+- **Line endings:** LF-normalize any Windows-edited scripts before transferring (`scp`) to macOS/Linux hosts.
+- **Zero-secret evaluation & publishing:** never store API keys or tokens in Windows/eval `.env`, TOML configs, Docker containers, or git repos (use an SSH-relayed loopback proxy that reads the key only on the inference host and redacts responses).
+- **Private vs public visibility check:** when publishing to a private fork, verify `gh repo view --json isPrivate` returns `true` before pushing.
+
 ## 5. Prove the published build equals the best
 
 - Run your harness back to back on the clean build and your hill-climb best image, against interleaved controls. They should match within noise.

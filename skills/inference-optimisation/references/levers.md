@@ -85,3 +85,41 @@ The numbers come from real hill-climbs (see the README's results). Use them as p
   - lookup-table codebooks (4× slower than ALU decode);
   - LSC prefetch (noise);
   - async scheduling (0%).
+
+## Apple Silicon / Metal engine selection `[S: Apple Silicon / Metal]` `[L]`
+
+Switching to a Metal-native engine tailored to the architecture and quant format routinely delivers **`1.5–5.9×`** over generic backends on identical weights (measured on 64 GB M5 Max, `iogpu.wired_limit_mb = 59392`):
+
+- **`Inkling-2-Mini` NVFP4 (`262K` ctx, `int8` KV, `DFlash2`, `c=4`):** `Super-Splash 1.7.4` (`172–235 tok/s` coding/tool, `3,386 tok/s` prefill, `240K` needle `90.2 tok/s` zero OOM, `48.5K` warm `99.9%` hit `0.0–0.1 s` TTFT) outperforms `oMLX 0.8.4` (`112.8 tok/s` short, `54.0` at `210K`), `mlx-serve v26.11.4` (`84–98 tok/s`), and `TensorFold 1.3.7` (`54–88 tok/s` DFlash2, `35–38` DSpark) by **`1.5–5.9×`**. Keep `oMLX 0.8.4` for `100K–210K` ultra-long prefill (`2,005–2,502 tok/s`) or `LoopCD-Logits` experiments.
+- **`Qwen3.8-Flash-Next` resident on 64 GB (`262K` ctx + native vision):** `Strata 0.1.70` + `Gyro-M v2 TQ2_0-noPLE` (`34.99 GiB` + external `PLE-only.gguf` + `iq_pack --compat-bf16` + `DFlash2` + `--lookup-chain 4`) sustains **`137–169 tok/s`** even at `45K` context (`85.7%` DFlash2 / `95.7%` lookup-chain acceptance, `215 ms` TTFT on `44.9K` cached, `8/12` real-repo solves) using `15 GiB` less GPU RAM than `Sushi 2.6bpw` (`6/12`).
+- **`Hy4-Flash STQ-2.25bpw` (`500K` ctx, `49.7–52.2 GB` resident + `118 GiB` SSD Engram, `DFly2`, native vision `0.26–0.29 s`):** `Sushi v1.8.1` with explicit **`--kv-quant 8`** jumped decode **`68.1 → 89.1 tok/s` (`+30.8%`)**, peaking `88–112 tok/s` (`94%` DFly2 acceptance, `--max-concurrent 4` joined Metal rows, `8/12` real-repo solves).
+- **`GLM-5.3-Flash 321B 2.4bpw` (`131K` ctx, KLD `0.074`):** `Sushi v1.8.1` (`--ssd-budget-gb 48`, `--max-resident-mem 54GB`, `--vision`, `--kv-quant 8`, `--no-mtp --no-drafter`) gave `5.6 s` boot, `123` resident slots/layer (`87.5%` warm cache hit), and native vision (`4.5–5.0 s`).
+- **`GigaChat4-37B-A4B Q4_K_M` on `llama.cpp` Metal + recurrent `MTP-3`** (`--spec-type draft-mtp --spec-draft-n-max 3`): **`2.15–2.20×`** speedup (`56.9 → 125.3 tok/s` instant, `50.2 → 108.0` reasoning, `169.2 tok/s` tool call, `154.4` at `15.6K`).
+
+## Speculative decoding — 2026 updates `[G]`
+
+- **`[S: Splash]` `--verify-rows all`:** **`+18.2%`** decode over `auto` on `Inkling-2-Mini` DFlash2 `[L]`.
+- **`[S: Strata]` `--lookup-chain 4`:** `95.7%` acceptance paired with `DFlash2` on `45K`-context agent turns `[L]`.
+- **`[E]` Zero-extra-KV drafters (`DFly2`, `arXiv:2611.34776`):** share target KV and sparse-attention indices; **Quantized Draft KV (`K4V4`)** (Nov 2026 arXiv) cuts draft KV `>66%` with `~1.3%` relative acceptance drop.
+- **`[G]` Know when to turn speculation OFF:** disable on SSD-bound MoEs when expert cache hit rate is `< 97%` (`k=4` verify widens unique experts `~2.9×`, multiplying NVMe misses) `[L]`, and on grammar-constrained / forced-tool spans if the backend lacks grammar-masked verify `[E/L]`.
+
+## KV cache quantization & prefix caching — 2026 updates `[G]`
+
+- **`[S: Sushi]` `--kv-quant 8` on `Hy4-Flash`:** **`+30.8%`** decode (`68.1 → 89.1 tok/s`) `[L]`.
+- **`[S: Splash 1.7.4]` SWA K/V release + `PR #882` + `--max-cache-disk 8GB`:** `~2×` concurrent RAM headroom, `57–85%` fewer SSD cache writes, and **`40×` follow-up TTFT** (`10.64 s → 0.266 s` at `8.3K` ctx) when tools appear mid-conversation `[L/E]`.
+- **`[G]` Never mutate `messages[0]` for dynamic injections:** appending rescue/system notes to the trailing `tool`/`user` turn restored **`99.5%` KV reuse (`38,683 / 38,882` tokens, `344 ms` vs `33 s` cold re-prefill)** `[L]`.
+- **`[E]` Literature:** `TurboQuant` (`~3-bit` rotated + sign-residual KV compression for `~5×` context capacity); `SGLang RadixAttention` tree prefix reuse.
+
+## SSD-streamed MoE & expert pruning `[G]`
+
+- **Scan-resistant `SLRU` expert eviction (`MacSeek`, 64 GB M5 Max) `[L]`:** **`+61%` session prefill** (`396 → 636 tok/s`), `+26%` 32.6K prefill (`745 → 942`), `+6%` decode (`32.5 → 34.6`).
+- **Lossy expert miss skipping (`MACSEEK_SKIP=1` / `--expert-pick-tolerance`) `[L]`:** `+25–33%` decode (`34.6 → 40.7–43.2 tok/s`, KL `0.0007–0.0049`); strictly a labelled lossy trade that must pass real-task gates.
+- **Multi-reader NVMe fills `[L/T]`:** `8–16` I/O threads saturate `~13.7 GB/s` uncached NVMe reads vs `~8.5 GB/s` default.
+- **Expert pruning (`RCO` / `HOPE`, `arXiv:2609.18916`) `[L/E]`:** treat as a **memory and prefill lever, not a decode-speed lever** (resident decode is unchanged; prefill jumps `~2×` when pruning eliminates SSD expert thrashing). Watch for calibration-domain regressions on non-calibrated languages or arithmetic.
+
+## Reasoning-budget, weight alignment & agentic orchestration `[G]`
+
+See `references/weight-engineering-and-orchestration.md` for full protocols:
+- Thinking-budget caps & shorter-thinking checkpoints: **`1.44–3.26×`** real task wall-time reduction `[L]`.
+- Explicit `reasoning_budget_tokens` on auxiliary critic calls: **`10–13×`** critic speedup (`180 s` stall eliminated) `[L]`.
+- Exact `edit.pt` inversion + `opens_own_message` budget enforcement: **`+2/12` real-repo solves** and **`0` length cuts** `[L]`.

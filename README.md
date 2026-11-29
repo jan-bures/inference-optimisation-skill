@@ -1,23 +1,27 @@
 # inference-optimisation
 
-An agent skill for **hill-climbing the speed of a local LLM server** on any hardware and any quantization. It covers:
+> Private fork of [`sybil-solutions/inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill), extended with Apple Silicon Metal engines (`Splash`, `Strata`, `Sushi`, `mlx-serve`, `oMLX`, `TensorFold`), proactive online frontier scanning, reasoning-budget & weight/LoRA alignment playbooks, KV-cache-safe agentic orchestration, and tiered recursive evaluation.
+
+An agent skill for **hill-climbing the speed and real-world throughput of a local LLM server** on any hardware and any quantization. It covers:
 
 - single-user and concurrent decode
-- speculative decoding
-- prefill
-- KV cache size
-- startup time and time to first token
+- speculative decoding (`MTP`, `EAGLE-3`, `DFlash2`, `DFly2`, `--lookup-chain`)
+- prefill and SSD-streamed MoE caching
+- KV cache quantization, sizing, and prefix caching
+- reasoning-budget enforcement, weight/LoRA alignment, and KV-cache-safe agentic orchestration
+- startup time, TTFT, and proactive online frontier scanning
 
-It works under a memory cap, and every result has to survive a full-context stability check.
+It works under a memory cap, and every result has to survive full-context stability and real-task gates.
 
 It encodes how we actually got these speedups. It is not a list of flags. The workflow:
 
+0. Scan the frontier online (new engine releases, open PRs, arXiv papers, HF quants, practitioner benchmarks).
 1. Compute the theoretical ceiling.
 2. Change one thing at a time.
-3. Measure against interleaved controls.
+3. Measure against interleaved controls (both greedy `T=0.0` and target `T`).
 4. Log every result, including the failures.
-5. Gate on long-context retrieval.
-6. Qualify a clean, pinned build before publishing.
+5. Gate on long-context retrieval, zero length cuts, and tiered recursive task evaluation (`quick → standard → full`).
+6. Qualify a clean, pinned, security-gated build before publishing.
 
 It works with Claude Code and any agent that loads `SKILL.md`-style skills. Any model can also follow it from [`PROMPT.md`](PROMPT.md).
 
@@ -34,6 +38,10 @@ Results from the hill-climbs this skill was distilled from. Every number was mea
 | **RTX 3090** | Qwen3.6-35B-A3B EXL3 3 bpw + MTP | **251.7 / 357.9 tok/s**, 1 user |
 | **RTX 3090** | Flash-Next EXL3, 256K context | MTP: 45.5 → **65.6 tok/s** |
 | **4× H200 NVL** | DeepSeek-V4.1-Flash, vLLM + speculative decoding | Crashed under load → **229.1 tok/s** decode, **17,546 tok/s** prefill; all six gates pass |
+| **Apple Silicon (64 GB M5 Max)** | Inkling-2-Mini-Honed, NVFP4, Super-Splash 1.7.4 + DFlash2 + `int8` KV + Cortheon | Decode: **172–235 tok/s** c1, **284 tok/s** c2 (`1.5–5.9×` vs sibling Metal engines)<br>262K ctx (`240K` needle `90.2 tok/s`), `48.5K` warm `99.9%` hit (`0.0–0.1 s` TTFT)<br>Exact `edit.pt` inversion + `opens_own_message` budget fix: `+2/12` solves, `0` length cuts |
+| **Apple Silicon (64 GB M5 Max)** | Qwen3.8-Flash-Next (Gyro-M v2), TQ2_0-noPLE, Strata 0.1.70 + DFlash2 + `--lookup-chain 4` | Decode: **137–169 tok/s** sustained even at `45K` ctx (`95.7%` accept, `215 ms` warm TTFT)<br>262K ctx + native vision, `15 GiB` less GPU RAM than 2.6bpw, **8/12** real-repo solves |
+| **Apple Silicon (64 GB M5 Max)** | Hy4-Flash, STQ 2.25bpw, Sushi v1.8.1 + DFly2 + `--kv-quant 8` | Decode: 68.1 → **89.1 tok/s** (`+30.8%`), peaking **88–112 tok/s** (`94%` accept)<br>500K ctx, native vision (`0.26 s`), critic budget fix `10–13×` faster, **8/12** real-repo solves |
+| **Apple Silicon (64 GB M5 Max)** | GigaChat4-37B-A4B, Q4_K_M, llama.cpp Metal + MTP-3 | Decode: 56.9 → **125.3 tok/s** (`2.20×`), tool call **169.2 tok/s** |
 
 Sources:
 
@@ -80,11 +88,13 @@ The skill has three parts:
 - When to stop, how to qualify and publish, and how to report.
 
 **[`references/`](skills/inference-optimisation/references): loaded only when needed.**
-- [`ceilings.md`](skills/inference-optimisation/references/ceilings.md): how to compute decode, prefill, TTFT, startup and KV maxima, with a worked example.
-- [`methodology.md`](skills/inference-optimisation/references/methodology.md): measurement traps. Chunk-counted tokens, mis-sized prompts, acceptance counters, drift, unified-memory accounting.
-- [`levers.md`](skills/inference-optimisation/references/levers.md): every lever with measured evidence. It is tagged general vs stack-specific.
-- [`gotchas.md`](skills/inference-optimisation/references/gotchas.md): known traps in vLLM, SGLang, llama.cpp and ExLlama, and on Intel, NVIDIA, Apple and AMD hardware.
-- [`publishing.md`](skills/inference-optimisation/references/publishing.md): pinning, clean builds, the six acceptance gates, proving the build matches the best, results cards.
+- [`frontier-research.md`](skills/inference-optimisation/references/frontier-research.md): mandatory proactive online scanning workflow (GitHub releases/PRs, arXiv, HF, X/blogs), late-2026 watchlist, triage checklist, and promotion gate.
+- [`ceilings.md`](skills/inference-optimisation/references/ceilings.md): how to compute decode, prefill, looped-depth, SSD-streamed MoE, TTFT, startup, and KV maxima, with Intel Arc B390 and 64 GB Apple Silicon worked examples.
+- [`methodology.md`](skills/inference-optimisation/references/methodology.md): measurement traps, greedy `T=0.0` control for speculative trajectory variance, real-denominator agent metrics, tiered recursive evaluation, zero-secret proxy isolation, and unified-memory accounting.
+- [`levers.md`](skills/inference-optimisation/references/levers.md): every lever with measured evidence, tagged general vs stack-specific (`[G]`/`[S]`) and local vs external (`[L]`/`[E]`).
+- [`weight-engineering-and-orchestration.md`](skills/inference-optimisation/references/weight-engineering-and-orchestration.md): exact LoRA base alignment (`edit.pt` inversion), BF16 ULP survival, GGUF security gating, reasoning-budget enforcement, and KV-cache-safe agentic rescue/critic orchestration.
+- [`gotchas.md`](skills/inference-optimisation/references/gotchas.md): known traps in vLLM, SGLang, llama.cpp, ExLlama, Splash, Strata, Sushi, MLX/oMLX/TensorFold, and on Intel, NVIDIA, Apple Silicon, and AMD hardware.
+- [`publishing.md`](skills/inference-optimisation/references/publishing.md): pinning, clean builds, security/integrity gates, the six acceptance gates, proving the build matches the best, and results cards.
 
 **[`scripts/`](skills/inference-optimisation/scripts): a small, engine-agnostic harness.** It is standard-library Python plus bash.
 - `bench.py` benchmarks any OpenAI-compatible server. It measures:
