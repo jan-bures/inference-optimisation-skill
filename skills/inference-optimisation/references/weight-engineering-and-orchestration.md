@@ -40,6 +40,8 @@ Run `gguf-radar` / `verify_gguf.py` on every third-party GGUF before loading:
 Reasoning token count is frequently the **#1 determinant of wall time per solved task** — larger than most kernel optimizations.
 
 - **Empirical leverage `[L]`:** On a 6-task coding suite, `94%` of all generated tokens (`24,453 / 25,946`) were `<think>` tokens. Adding a `1,024`-token thinking cap cut total wall time **`3.26×`** (`246 s → 74.7 s`) while *raising* solves from **`5/6 → 6/6`**. Switching to a shorter-thinking checkpoint (`Swift 1.5`) delivered **`1.44×`** wall-time speedup.
+- **SSD-streamed MoE thinking-cap leverage `[L]`:** On `Hy4-Flash-Sushi-STQ-2.25bpw` (`118 GiB` SSD Engram, ~25–35 tok/s), an `8,192`-token per-turn thinking cap (`medium`) burned 2–4 min/turn and caused widespread wall-clock timeouts (`1/6` `private-hard6`, `21.8%` FeatureBench PASSED with 3/5 tasks holding 18–33 KB patches killed at 900 s). Tightening the thinking cap 4× to **`2,048` tokens/turn** jumped `private-hard6` **`1/6 → 3/6 (+33.3 pts)`**, FeatureBench PASSED **`21.8% → 72.3% (+50.5 pts, 2/5 RESOLVED)`**, Harbor TB **`40% → 50% (+10 pts)`**, and cut `SciCode` time **`1.8×`** (`59.4 m → 33.6 m`) with **`0.0%` quality loss** (`46.7% / 54.0%`), raising the 4-axis composite **`+23.5 pts`** (`31.3% → 54.8%`)!
+- **2-bit ternary quant (`TQ2_0`) sampling stability `[L]`:** On `Signal-2-Flash-Next-Gyro-M-TQ2_0`, removing the `T=0.6, top_p=0.95, top_k=20, min_p=0.05` clamp in favor of `T=1.0, top_p=0.95` regressed real-repo wall time **`+33%`** (`34.5 m → 46.2 m`) via rambling/timeouts (`0/6`, NO-PROMOTE). Keep tight `top_k`/`min_p` sampling on ultra-low-bit (`TQ2_0`) checkpoints.
 - **External corroboration `[E]`:** `arXiv:2606.00206` (`think_penalty`: `12–23%` shorter CoT, cuts quantized overthinking errors by up to `58%`); `arXiv:2604.10739` (*When More Thinking Hurts*).
 
 ### The `opens_own_message` budget-bypass bug `[L]`
@@ -61,7 +63,8 @@ Test-time compute helps coding agents only when it **adds zero overhead to healt
 
 ### Zero-overhead passthrough by default
 - Run all normal agentic tool-calling turns and `none`/`low` fast chat at **`B=1` streaming SSE passthrough** (`0` latency overhead).
-- Reserve multi-branch consensus (`B=3/4`) strictly for `medium+` non-tool hard reasoning prompts (verified `0/3 → 3/3` in `17.5–31.0 s` `[L]`).
+- **Text-protocol agent passthrough guard `[L]`:** Harnesses like `terminus-2`, `mini_swe_agent`, and `SciCode` send multi-turn/long prompts **without** native OpenAI `tools` schemas. Without an explicit guard, `has_tools=False` accidentally triggers `B=4` consensus (~23× slowdown, `150 s → 6.5 s/turn`, plus JSON parser corruption). Always bypass `B=4` to direct `B=1` passthrough whenever `messages` contains `assistant`/`system`/`developer` roles, `response_format` is set, `temperature == 0`, `max_tokens <= 256`, or total prompt length exceeds `~1,200` chars.
+- Reserve multi-branch consensus (`B=3/4`) strictly for short single-turn `medium+` non-tool hard reasoning prompts (verified `0/3 → 3/3` in `17.5–31.0 s` `[L]`).
 
 ### Milestone-gated interventions (trigger only when stuck or finishing)
 1. **Death-Spiral Rescue:** trigger only on discrete consecutive-failure milestones `n in (3, 6)` (never every turn), with `max_neutral_gap=4` so interleaved `read`/`edit` inspection turns do not reset the streak.
@@ -77,6 +80,7 @@ Test-time compute helps coding agents only when it **adds zero overhead to healt
 
 ### Two non-negotiable KV & slot invariants `[L]`
 1. **NEVER mutate `messages[0]` (or any historical prefix message):** inject rescue notes by appending to the **trailing `tool` or `user` message**. Moving rescue injection from `messages[0]` to the trailing turn restored **`38,683 / 38,882` (`99.5%`) KV prefix reuse in `344 ms`** instead of a **`33 s` cold re-prefill** (`~96×` faster).
-2. **Match branch count to backend KV slot architecture:**
+2. **Match branch count and client concurrency to backend KV slot architecture:**
    - Multi-slot batched engines (`Super-Splash 1.7.4`, `c=4`): use **`branches=3`** for parallel rescue diversity.
    - Single-slot or 2-slot parked-KV engines (`Strata --parallel 1`, `Sushi`): use **serial `branches=1`**. Firing `B=3` parallel critic calls on a 2-slot engine evicts the main session's `40K+` KV cache!
+   - **Benchmark / eval client concurrency on single-GPU serialized servers (`capacity=1`) `[L]`:** Running `n_concurrent >= 2` multi-turn coding containers (e.g. Harbor / FeatureBench) against a single-slot server evicts the active KV cache on every alternating turn (`O(T²)` cold prefill) and splits GPU bandwidth across ticking per-task timeouts (`gyro-m-v2` went from `0/5` `TimeExceeded` under `n_concurrent=2` → clean completions on `signal2-gyro-m` 4/5 and `hy4-flash:low` 5/5 under `n_concurrent=1`). Always set `n_concurrent=1` / `max_connections=1` when benchmarking a single-GPU serialized local server.
